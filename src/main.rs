@@ -96,6 +96,8 @@ struct Clip {
 #[derive(Clone)]
 struct Settings {
     through_black: bool,
+    custom_transition: bool,
+    custom_fade: bool,
     transition: f64,
     fade: f64,
     short_side: u32,
@@ -261,7 +263,72 @@ fn merge(
     }
 }
 
+const THUMB: usize = 96;
+const PREVIEW_FPS: f64 = 10.0;
+
+/// Кадры первых секунд клипа: первый служит превью, все вместе проигрываются при наведении
+struct Preview {
+    rx: Receiver<Vec<u8>>,
+    frames: Vec<egui::TextureHandle>,
+    hover_since: Option<f64>,
+}
+
+impl Preview {
+    fn start(path: &Path, ctx: &egui::Context) -> Self {
+        let (tx, rx) = channel();
+        let (path, ctx) = (path.to_path_buf(), ctx.clone());
+        thread::spawn(move || {
+            let filter = format!(
+                "fps={PREVIEW_FPS},scale={THUMB}:{THUMB}:force_original_aspect_ratio=increase,\
+                 crop={THUMB}:{THUMB}"
+            );
+            let child = command()
+                .args(["-v", "error", "-t", "5", "-i"])
+                .arg(path)
+                .args(["-an", "-vf", filter.as_str()])
+                .args(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn();
+            let Ok(mut child) = child else { return };
+            if let Some(mut out) = child.stdout.take() {
+                let mut frame = vec![0u8; THUMB * THUMB * 4];
+                while out.read_exact(&mut frame).is_ok() && tx.send(frame.clone()).is_ok() {
+                    ctx.request_repaint();
+                }
+            }
+            let _ = child.wait();
+        });
+        Self { rx, frames: Vec::new(), hover_since: None }
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui) {
+        while let Ok(data) = self.rx.try_recv() {
+            let image = egui::ColorImage::from_rgba_unmultiplied([THUMB, THUMB], &data);
+            let texture = ui.ctx().load_texture("preview", image, egui::TextureOptions::LINEAR);
+            self.frames.push(texture);
+        }
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::hover());
+        let now = ui.input(|i| i.time);
+        let mut index = 0;
+        if response.hovered() && !self.frames.is_empty() {
+            let since = *self.hover_since.get_or_insert(now);
+            index = ((now - since) * PREVIEW_FPS) as usize % self.frames.len();
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
+        } else {
+            self.hover_since = None;
+        }
+        ui.painter().rect_filled(rect, 8.0, CARD);
+        if let Some(texture) = self.frames.get(index) {
+            egui::Image::new(texture).rounding(8.0).paint_at(ui, rect);
+        }
+    }
+}
+
 struct App {
+    previews: std::collections::HashMap<u64, Preview>,
     files: Vec<Clip>,
     next_id: u64,
     result: Option<PathBuf>,
@@ -275,10 +342,13 @@ impl Default for App {
     fn default() -> Self {
         Self {
             files: Vec::new(),
+            previews: Default::default(),
             next_id: 0,
             result: None,
             settings: Settings {
                 through_black: false,
+                custom_transition: false,
+                custom_fade: false,
                 transition: 1.0,
                 fade: 2.0,
                 short_side: 1080,
@@ -296,9 +366,10 @@ impl Default for App {
 }
 
 const EXTENSIONS: [&str; 6] = ["mp4", "mov", "m4v", "mkv", "avi", "webm"];
-const ACCENT: egui::Color32 = egui::Color32::from_rgb(110, 118, 255);
-const CARD: egui::Color32 = egui::Color32::from_rgb(30, 31, 38);
-const MUTED: egui::Color32 = egui::Color32::from_rgb(140, 143, 158);
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(99, 102, 241);
+const CARD: egui::Color32 = egui::Color32::from_rgb(18, 19, 24);
+const TRACK: egui::Color32 = egui::Color32::from_rgb(26, 27, 34);
+const MUTED: egui::Color32 = egui::Color32::from_rgb(139, 141, 152);
 
 fn setup_style(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
@@ -307,7 +378,9 @@ fn setup_style(ctx: &egui::Context) {
         style.spacing.button_padding = egui::vec2(10.0, 5.0);
         style.spacing.slider_width = 220.0;
         let v = &mut style.visuals;
-        v.panel_fill = egui::Color32::from_rgb(19, 20, 25);
+        v.panel_fill = egui::Color32::from_rgb(9, 9, 11);
+        v.widgets.inactive.weak_bg_fill = TRACK;
+        v.widgets.inactive.bg_fill = TRACK;
         v.selection.bg_fill = ACCENT;
         v.selection.stroke.color = egui::Color32::WHITE;
         for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
@@ -378,7 +451,7 @@ impl App {
 
     /// Большая область: сюда перетаскивают файлы, по клику открывается выбор.
     fn drop_zone(&mut self, ui: &mut egui::Ui) {
-        let height = if self.files.is_empty() { 220.0 } else { 90.0 };
+        let height = if self.files.is_empty() { 120.0 } else { 64.0 };
         let size = egui::vec2(ui.available_width(), height);
         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
         let dragging = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
@@ -388,7 +461,7 @@ impl App {
         let border = if active { ACCENT } else { MUTED.gamma_multiply(0.4) };
         ui.painter()
             .rect(rect, 14.0, fill, egui::Stroke::new(1.5, border));
-        let title = if dragging { "Отпустите, чтобы добавить" } else { "Перетащите видео или музыку" };
+        let title = if dragging { "Отпустите, чтобы добавить" } else { "Перетащите видео сюда" };
         ui.painter().text(
             rect.center() - egui::vec2(0.0, 11.0),
             egui::Align2::CENTER_CENTER,
@@ -415,28 +488,37 @@ impl App {
     }
 
     fn file_list(&mut self, ui: &mut egui::Ui) {
-        if self.files.is_empty() {
-            return;
-        }
+        self.previews
+            .retain(|id, _| self.files.iter().any(|c| c.id == *id));
         let any = self.files.iter().any(|c| c.sound);
         let text = if any { "Отключить звук везде" } else { "Включить звук везде" };
-        if ui.button(text).clicked() {
-            self.files.iter_mut().for_each(|c| c.sound = !any);
-        }
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Клипы").size(16.0).strong());
+            ui.colored_label(MUTED, format!("{}/{MAX_VIDEOS}", self.files.len()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let button = egui::Button::new(text).small();
+                if ui.add_enabled(!self.files.is_empty(), button).clicked() {
+                    self.files.iter_mut().for_each(|c| c.sound = !any);
+                }
+            });
+        });
 
         let (mut moved, mut remove) = (None, None);
         let count = self.files.len();
         for (i, clip) in self.files.iter_mut().enumerate() {
             let row = egui::Frame::none()
-                .fill(CARD)
-                .rounding(10.0)
+                .fill(TRACK)
+                .rounding(12.0)
                 .inner_margin(10.0)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let (r, handle) =
                             ui.allocate_exact_size(egui::vec2(14.0, 18.0), egui::Sense::drag());
-                        for dy in [-4.0, 0.0, 4.0] {
-                            ui.painter().hline(r.x_range(), r.center().y + dy, (1.5, MUTED));
+                        for dy in [-5.0, 0.0, 5.0] {
+                            for dx in [-3.0, 3.0] {
+                                let dot = r.center() + egui::vec2(dx, dy);
+                                ui.painter().circle_filled(dot, 1.3, MUTED);
+                            }
                         }
                         handle.dnd_set_drag_payload(i);
                         handle.on_hover_cursor(egui::CursorIcon::Grab);
@@ -444,23 +526,38 @@ impl App {
                         if speaker(ui, clip.id, clip.sound).clicked() {
                             clip.sound = !clip.sound;
                         }
+                        self.previews
+                            .entry(clip.id)
+                            .or_insert_with(|| Preview::start(&clip.path, ui.ctx()))
+                            .show(ui);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("×").clicked() {
+                            let ghost = |text: &str| {
+                                egui::Button::new(egui::RichText::new(text).color(MUTED))
+                                    .frame(false)
+                                    .min_size(egui::vec2(24.0, 26.0))
+                            };
+                            if ui.add(ghost("×")).clicked() {
                                 remove = Some(i);
                             }
-                            if ui.add_enabled(i + 1 < count, egui::Button::new("⏷").small()).clicked() {
+                            ui.add_space(14.0);
+                            if ui.add_enabled(i + 1 < count, ghost("⏷")).clicked() {
                                 moved = Some((i, i + 1));
                             }
-                            if ui.add_enabled(i > 0, egui::Button::new("⏶").small()).clicked() {
+                            if ui.add_enabled(i > 0, ghost("⏶")).clicked() {
                                 moved = Some((i, i - 1));
                             }
-                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.add_space(6.0);
                                 let name = clip.path.file_name().unwrap_or_default().to_string_lossy();
                                 let label = egui::Label::new(name.as_ref())
                                     .truncate()
                                     .selectable(false)
                                     .sense(egui::Sense::drag());
                                 ui.add(label).dnd_set_drag_payload(i);
+                                let seconds = clip.duration.round() as u64;
+                                let time = format!("{}:{:02}", seconds / 60, seconds % 60);
+                                ui.label(egui::RichText::new(time).small().color(MUTED));
                             });
                         });
                     });
@@ -484,68 +581,191 @@ impl App {
         }
     }
 
-    fn settings_panel(&mut self, ui: &mut egui::Ui) {
-        let s = &mut self.settings;
-
-        ui.label("Музыка");
-        ui.horizontal(|ui| {
-            if ui.button("♫ Добавить").clicked() {
-                if let Some(path) = rfd::FileDialog::new()
+    fn music_zone(&mut self, ui: &mut egui::Ui) {
+        let size = egui::vec2(ui.available_width(), 52.0);
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        let dragging = ui.ctx().input(|i| {
+            i.raw.hovered_files.iter().any(|f| {
+                f.path
+                    .as_ref()
+                    .and_then(|p| p.extension()?.to_str())
+                    .is_some_and(|e| AUDIO_EXT.contains(&e.to_lowercase().as_str()))
+            })
+        });
+        let active = dragging || response.hovered();
+        if dragging {
+            ui.painter().rect_filled(rect, 12.0, ACCENT.gamma_multiply(0.15));
+        }
+        let color = if active { ACCENT } else { MUTED.gamma_multiply(0.6) };
+        let r = rect.shrink(1.0);
+        let path = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+        ui.painter()
+            .extend(egui::Shape::dashed_line(&path, (1.0, color), 5.0, 4.0));
+        let text = match &self.settings.music {
+            Some(m) => {
+                let name = m.file_name().unwrap_or_default().to_string_lossy();
+                let short: String = name.chars().take(32).collect();
+                format!("♫  {short}   ·   × убрать")
+            }
+            None => "♫  Добавить музыку или перетащить файл".into(),
+        };
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            text,
+            egui::FontId::proportional(13.0),
+            if active { egui::Color32::WHITE } else { MUTED },
+        );
+        if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            if self.settings.music.is_some() {
+                self.settings.music = None;
+            } else {
+                self.settings.music = rfd::FileDialog::new()
                     .add_filter("Музыка", &AUDIO_EXT)
-                    .pick_file()
-                {
-                    s.music = Some(path);
-                }
+                    .pick_file();
             }
-            if s.music.is_some() && ui.button("× Убрать").clicked() {
-                s.music = None;
-            }
-        });
-        if let Some(music) = &s.music {
-            let name = music.file_name().unwrap_or_default().to_string_lossy();
-            ui.add(egui::Label::new(name.as_ref()).truncate());
         }
+    }
 
-        ui.label("Переход, с");
-        ui.horizontal_wrapped(|ui| {
-            chips(ui, &mut s.transition, &[(0.5, "0,5"), (1.0, "1"), (1.5, "1,5"), (2.0, "2")]);
-            ui.add(number(&mut s.transition, 0.2, 3.0));
-        });
-        ui.horizontal_wrapped(|ui| {
-            chips(ui, &mut s.through_black, &[(false, "Перекрёстный"), (true, "Через затемнение")]);
-        });
-        ui.label("Затухание в конце, с");
-        ui.horizontal_wrapped(|ui| {
-            chips(ui, &mut s.fade, &[(1.0, "1"), (2.0, "2"), (3.0, "3"), (5.0, "5")]);
-            ui.add(number(&mut s.fade, 0.5, 5.0));
-        });
-        ui.label("Разрешение");
-        ui.horizontal_wrapped(|ui| {
-            chips(ui, &mut s.short_side, &[(720, "720p"), (1080, "1080p"), (1440, "2K"), (2160, "4K")]);
-        });
-        ui.label("Формат");
-        ui.horizontal_wrapped(|ui| {
-            chips(ui, &mut s.vertical, &[(false, "16:9"), (true, "9:16")]);
-        });
-        ui.label("Кадр/с");
-        ui.horizontal_wrapped(|ui| {
-            chips(ui, &mut s.fps, &[(24, "24"), (25, "25"), (30, "30"), (50, "50"), (60, "60")]);
-        });
-        ui.label("Сжатие");
-        ui.horizontal_wrapped(|ui| {
-            chips(
-                ui,
-                &mut s.level,
-                &[(0, "Максимум"), (1, "Высокое"), (2, "Среднее"), (3, "Сильное"), (CUSTOM, "Своё")],
-            );
-        });
-        let description = LEVELS.get(s.level).map_or("Свой битрейт", |l| l.1);
-        ui.colored_label(MUTED, description);
-        let mut value = s.mbps();
-        if ui.add(number(&mut value, 0.5, 200.0).suffix(" Мбит/с")).changed() {
-            s.custom_mbps = value;
-            s.level = CUSTOM;
+    fn transitions_card(&mut self, ui: &mut egui::Ui) {
+        let s = &mut self.settings;
+        title(ui, "Переходы и звук");
+        ui.colored_label(MUTED, "Длительность перехода");
+        duration(ui, "tr", &mut s.transition, &mut s.custom_transition, [0.5, 1.0, 1.5, 2.0], 3.0);
+        let i = usize::from(s.through_black);
+        if let Some(i) = segmented(ui, "kind", i, &["Перекрёстный", "Через затемнение"], &[]) {
+            s.through_black = i == 1;
         }
+        ui.colored_label(MUTED, "Затухание в конце");
+        duration(ui, "fade", &mut s.fade, &mut s.custom_fade, [1.0, 2.0, 3.0, 4.0], 5.0);
+    }
+
+    fn export_card(&mut self, ui: &mut egui::Ui) {
+        let s = &mut self.settings;
+        title(ui, "Параметры экспорта");
+        ui.colored_label(MUTED, "Формат");
+        let icons = [egui::vec2(18.0, 10.0), egui::vec2(10.0, 18.0)];
+        if let Some(i) = segmented(ui, "ar", usize::from(s.vertical), &["16:9", "9:16"], &icons) {
+            s.vertical = i == 1;
+        }
+        ui.colored_label(MUTED, "Разрешение");
+        let sizes = [720, 1080, 1440, 2160];
+        let i = sizes.iter().position(|v| *v == s.short_side).unwrap_or(1);
+        if let Some(i) = segmented(ui, "res", i, &["720p", "1080p", "2K", "4K"], &[]) {
+            s.short_side = sizes[i];
+        }
+        ui.colored_label(MUTED, "Кадр/с");
+        let rates = [24, 25, 30, 50, 60];
+        let i = rates.iter().position(|v| *v == s.fps).unwrap_or(2);
+        if let Some(i) = segmented(ui, "fps", i, &["24", "25", "30", "50", "60"], &[]) {
+            s.fps = rates[i];
+        }
+        ui.horizontal(|ui| {
+            ui.colored_label(MUTED, "Сжатие");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let badge = format!("  {:.1} Мбит/с  ", s.mbps());
+                ui.label(egui::RichText::new(badge).small().background_color(TRACK));
+            });
+        });
+        let names = ["Максимум", "Высокое", "Среднее", "Сильное", "Своё"];
+        if let Some(i) = segmented(ui, "crf", s.level, &names, &[]) {
+            if i == CUSTOM {
+                s.custom_mbps = s.mbps();
+            }
+            s.level = i;
+        }
+        if s.level == CUSTOM {
+            ui.add(number(&mut s.custom_mbps, 0.5, 200.0).prefix("✏ ").suffix(" Мбит/с"));
+        } else {
+            ui.colored_label(MUTED, LEVELS[s.level].1);
+        }
+    }
+}
+
+fn title(ui: &mut egui::Ui, text: &str) {
+    ui.label(egui::RichText::new(text).size(16.0).strong());
+}
+
+fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::none()
+        .fill(CARD)
+        .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha(18)))
+        .rounding(16.0)
+        .inner_margin(16.0)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+}
+
+/// Цельный переключатель с плавно скользящей подсветкой
+fn segmented(
+    ui: &mut egui::Ui,
+    id: &str,
+    selected: usize,
+    labels: &[&str],
+    icons: &[egui::Vec2],
+) -> Option<usize> {
+    let size = egui::vec2(ui.available_width(), 36.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let width = (rect.width() - 6.0) / labels.len() as f32;
+    let pos = ui
+        .ctx()
+        .animate_value_with_time(ui.id().with(id), selected as f32, 0.2);
+    let cell = |i: f32| {
+        egui::Rect::from_min_size(
+            rect.min + egui::vec2(3.0 + i * width, 3.0),
+            egui::vec2(width, 30.0),
+        )
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 11.0, TRACK);
+    painter.rect_stroke(cell(pos).expand(1.0), 9.0, (2.0, ACCENT.gamma_multiply(0.35)));
+    painter.rect_filled(cell(pos), 8.0, ACCENT);
+    for (i, label) in labels.iter().enumerate() {
+        let color = if i == selected { egui::Color32::WHITE } else { MUTED };
+        let mut center = cell(i as f32).center();
+        if let Some(icon) = icons.get(i) {
+            let r = egui::Rect::from_center_size(center - egui::vec2(24.0, 0.0), *icon);
+            painter.rect_stroke(r, 2.0, (1.5, color));
+            center.x += 8.0;
+        }
+        let font = egui::FontId::proportional(12.5);
+        painter.text(center, egui::Align2::CENTER_CENTER, label, font, color);
+    }
+    let clicked = response.clicked();
+    let pointer = response.interact_pointer_pos();
+    response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    pointer.filter(|_| clicked).map(|p| {
+        (((p.x - rect.left() - 3.0) / width).max(0.0) as usize).min(labels.len() - 1)
+    })
+}
+
+/// Пресеты длительности и отдельное поле ввода для своего значения
+fn duration(
+    ui: &mut egui::Ui,
+    id: &str,
+    value: &mut f64,
+    custom: &mut bool,
+    presets: [f64; 4],
+    max: f64,
+) {
+    let labels: Vec<String> = presets
+        .iter()
+        .map(|v| format!("{v} с").replace('.', ","))
+        .chain(["Своё".to_string()])
+        .collect();
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let found = presets.iter().position(|v| v == value);
+    let selected = if *custom { 4 } else { found.unwrap_or(4) };
+    if let Some(i) = segmented(ui, id, selected, &labels, &[]) {
+        *custom = i == 4;
+        if let Some(v) = presets.get(i) {
+            *value = *v;
+        }
+    }
+    if selected == 4 {
+        ui.add(number(value, 0.2, max).prefix("✏ ").suffix(" с"));
     }
 }
 
@@ -554,42 +774,20 @@ fn mix(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
     egui::Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
 }
 
-/// Горизонтальный ряд кнопок-блоков с плавной подсветкой выбранной
-fn chips<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)]) {
-    for &(option, text) in options {
-        let font = egui::FontId::proportional(14.0);
-        let galley = ui
-            .painter()
-            .layout_no_wrap(text.to_string(), font, egui::Color32::PLACEHOLDER);
-        let size = galley.size() + egui::vec2(24.0, 14.0);
-        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-        if response.clicked() {
-            *value = option;
-        }
-        let t = ui.ctx().animate_bool_with_time(response.id, *value == option, 0.2);
-        let base = if response.hovered() { mix(CARD, ACCENT, 0.15) } else { CARD };
-        let fill = mix(base, ACCENT, t * 0.45);
-        let border = mix(CARD, ACCENT, t);
-        ui.painter().rect(rect, 9.0, fill, egui::Stroke::new(1.5, border));
-        let color = mix(MUTED, egui::Color32::WHITE, t);
-        ui.painter()
-            .galley(rect.center() - galley.size() / 2.0, galley, color);
-        response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    }
-}
-
 /// Значок динамика: зелёный — звук есть, красный перечёркнутый — выключен
 fn speaker(ui: &mut egui::Ui, id: u64, on: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(22.0, 18.0), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
     let t = ui
         .ctx()
         .animate_bool_with_time(egui::Id::new(("sound", id)), on, 0.25);
     let color = mix(
-        egui::Color32::from_rgb(235, 87, 87),
-        egui::Color32::from_rgb(76, 201, 120),
+        egui::Color32::from_rgb(224, 108, 108),
+        egui::Color32::from_rgb(52, 168, 130),
         t,
     );
-    let at = |x: f32, y: f32| rect.min + egui::vec2(x, y);
+    ui.painter()
+        .circle_filled(rect.center(), 15.0, color.gamma_multiply(0.16));
+    let at = |x: f32, y: f32| rect.min + egui::vec2(x + 4.0, y + 6.0);
     let painter = ui.painter();
     painter.rect_filled(egui::Rect::from_min_max(at(2.0, 6.0), at(6.0, 12.0)), 0.0, color);
     painter.add(egui::Shape::convex_polygon(
@@ -660,49 +858,56 @@ impl eframe::App for App {
             self.add(dropped.into_iter().filter_map(|f| f.path));
         }
 
-        let frame = egui::Frame::central_panel(&ctx.style()).inner_margin(24.0);
-        egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.heading("Склейка видео");
-                ui.colored_label(MUTED, format!("{} из {MAX_VIDEOS}", self.files.len()));
-
-                ui.add_enabled_ui(idle, |ui| {
-                    self.drop_zone(ui);
-                    self.file_list(ui);
-                    self.settings_panel(ui);
+        let footer = egui::Frame::none()
+            .fill(egui::Color32::from_rgba_unmultiplied(18, 19, 24, 235))
+            .inner_margin(16.0);
+        egui::TopBottomPanel::bottom("footer").frame(footer).show(ctx, |ui| {
+            if !self.files.is_empty() {
+                let (seconds, mb) = self.estimate();
+                let seconds = seconds.round() as u64;
+                ui.vertical_centered(|ui| {
+                    let text = format!("Длина {}:{:02}  •  ~{mb:.0} МБ", seconds / 60, seconds % 60);
+                    ui.colored_label(MUTED, text);
                 });
-
-                if !self.files.is_empty() {
-                    let (seconds, mb) = self.estimate();
-                    let seconds = seconds.round() as u64;
-                    ui.label(format!(
-                        "Длина {}:{:02}, размер примерно {:.0} МБ",
-                        seconds / 60,
-                        seconds % 60,
-                        mb
-                    ));
-                }
-                let ready = idle && !self.files.is_empty();
-                let button = egui::Button::new(
-                    egui::RichText::new("Склеить и сохранить").size(16.0).color(egui::Color32::WHITE),
-                )
-                .fill(ACCENT)
-                .rounding(10.0)
-                .min_size(egui::vec2(ui.available_width(), 44.0));
-                if ui.add_enabled(ready, button).clicked() {
-                    self.start(ctx);
-                }
-                if !idle {
-                    ui.add(egui::ProgressBar::new(self.progress).fill(ACCENT).show_percentage());
-                }
-                ui.colored_label(MUTED, &self.status);
-                if let Some(path) = &self.result {
-                    if ui.button("Показать файл").clicked() {
-                        if let Err(e) = reveal(path) {
-                            self.status = format!("Не удалось открыть папку: {e}");
-                        }
+            }
+            let button = egui::Button::new(
+                egui::RichText::new("Склеить и сохранить").size(16.0).color(egui::Color32::WHITE),
+            )
+            .fill(ACCENT)
+            .rounding(12.0)
+            .min_size(egui::vec2(ui.available_width(), 48.0));
+            if ui.add_enabled(idle && !self.files.is_empty(), button).clicked() {
+                self.start(ctx);
+            }
+            if !idle {
+                ui.add(egui::ProgressBar::new(self.progress).fill(ACCENT).show_percentage());
+            }
+            if !self.status.is_empty() {
+                egui::ScrollArea::vertical().max_height(70.0).show(ui, |ui| {
+                    ui.colored_label(MUTED, &self.status);
+                });
+            }
+            if let Some(path) = &self.result {
+                if ui.button("Показать в папке").clicked() {
+                    if let Err(e) = reveal(path) {
+                        self.status = format!("Не удалось открыть папку: {e}");
                     }
                 }
+            }
+        });
+
+        let frame = egui::Frame::central_panel(&ctx.style()).inner_margin(16.0);
+        egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.add_enabled_ui(idle, |ui| {
+                    card(ui, |ui| {
+                        self.file_list(ui);
+                        self.drop_zone(ui);
+                        self.music_zone(ui);
+                    });
+                    card(ui, |ui| self.transitions_card(ui));
+                    card(ui, |ui| self.export_card(ui));
+                });
             });
         });
     }
@@ -711,8 +916,8 @@ impl eframe::App for App {
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([480.0, 780.0])
-            .with_min_inner_size([380.0, 480.0])
+            .with_inner_size([460.0, 820.0])
+            .with_min_inner_size([430.0, 560.0])
             .with_drag_and_drop(true),
         ..Default::default()
     };

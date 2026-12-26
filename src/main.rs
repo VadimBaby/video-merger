@@ -86,7 +86,16 @@ fn probe(path: &Path) -> Result<(f64, bool), String> {
 }
 
 #[derive(Clone)]
+struct Clip {
+    id: u64,
+    path: PathBuf,
+    duration: f64,
+    sound: bool,
+}
+
+#[derive(Clone)]
 struct Settings {
+    through_black: bool,
     transition: f64,
     fade: f64,
     short_side: u32,
@@ -94,7 +103,6 @@ struct Settings {
     fps: u32,
     level: usize,
     custom_mbps: f64,
-    keep_audio: bool,
     music: Option<PathBuf>,
 }
 
@@ -120,13 +128,13 @@ enum Msg {
 }
 
 fn merge(
-    files: &[PathBuf],
+    files: &[Clip],
     output: &Path,
     s: &Settings,
     tx: &Sender<Msg>,
     ctx: &egui::Context,
 ) -> Result<(), String> {
-    if files.iter().chain(s.music.as_ref()).any(|f| f == output) {
+    if files.iter().map(|c| &c.path).chain(s.music.as_ref()).any(|f| f == output) {
         return Err("Нельзя сохранять результат поверх исходного видео".into());
     }
 
@@ -140,7 +148,8 @@ fn merge(
     let mut filters = Vec::new();
     let mut durations = Vec::new();
 
-    for (i, file) in files.iter().enumerate() {
+    for (i, clip) in files.iter().enumerate() {
+        let file = &clip.path;
         let (raw, has_audio) = probe(file)?;
         // Длительность, кратная кадру, чтобы переходы не "уплывали"
         let d = (raw * fps).floor() / fps;
@@ -161,7 +170,7 @@ fn merge(
         ));
 
         // Если звука нет, подставляем тишину
-        let source = if has_audio && s.keep_audio {
+        let source = if has_audio && clip.sound {
             format!("[{i}:a:0]aresample=48000,")
         } else {
             "anullsrc=r=48000:cl=stereo,".to_string()
@@ -175,12 +184,13 @@ fn merge(
     // Цепочка переходов: каждый следующий клип накладывается на конец предыдущих
     let (mut video, mut audio) = ("v0".to_string(), "a0".to_string());
     let mut total = durations[0];
+    let kind = if s.through_black { "fadeblack" } else { "fade" };
     for i in 1..n {
         let offset = total - t;
         filters.push(format!(
-            "[{video}][v{i}]xfade=transition=fade:duration={t:.3}:offset={offset:.6}[vx{i}]"
+            "[{video}][v{i}]xfade=transition={kind}:duration={t:.3}:offset={offset:.6}[vx{i}]"
         ));
-        filters.push(format!("[{audio}][a{i}]acrossfade=d={t:.3}[ax{i}]"));
+        filters.push(format!("[{audio}][a{i}]acrossfade=d={t:.3}:c1=qsin:c2=qsin[ax{i}]"));
         video = format!("vx{i}");
         audio = format!("ax{i}");
         total += durations[i] - t;
@@ -252,8 +262,9 @@ fn merge(
 }
 
 struct App {
-    files: Vec<PathBuf>,
-    durations: std::collections::HashMap<PathBuf, f64>,
+    files: Vec<Clip>,
+    next_id: u64,
+    result: Option<PathBuf>,
     settings: Settings,
     progress: f32,
     status: String,
@@ -264,8 +275,10 @@ impl Default for App {
     fn default() -> Self {
         Self {
             files: Vec::new(),
-            durations: Default::default(),
+            next_id: 0,
+            result: None,
             settings: Settings {
+                through_black: false,
                 transition: 1.0,
                 fade: 2.0,
                 short_side: 1080,
@@ -273,7 +286,6 @@ impl Default for App {
                 fps: 30,
                 level: 1,
                 custom_mbps: 8.0,
-                keep_audio: true,
                 music: None,
             },
             progress: 0.0,
@@ -321,8 +333,9 @@ impl App {
             } else {
                 match probe(&path) {
                     Ok((duration, _)) => {
-                        self.durations.insert(path.clone(), duration);
-                        self.files.push(path);
+                        self.next_id += 1;
+                        let id = self.next_id;
+                        self.files.push(Clip { id, path, duration, sound: true });
                         self.status.clear();
                     }
                     Err(e) => self.status = e,
@@ -334,7 +347,7 @@ impl App {
     /// Примерные длительность (с) и размер (МБ) результата
     fn estimate(&self) -> (f64, f64) {
         let s = &self.settings;
-        let sum: f64 = self.files.iter().filter_map(|f| self.durations.get(f)).sum();
+        let sum: f64 = self.files.iter().map(|c| c.duration).sum();
         let overlap = self.files.len().saturating_sub(1) as f64 * s.transition;
         let total = (sum - overlap).max(0.0);
         (total, (s.mbps() * 1e6 + 192_000.0) * total / 8.0 / 1e6)
@@ -353,6 +366,7 @@ impl App {
         let (tx, rx) = channel();
         let (files, settings, ctx) = (self.files.clone(), self.settings.clone(), ctx.clone());
         self.job = Some(rx);
+        self.result = None;
         self.progress = 0.0;
         self.status = "Склеиваю...".into();
         thread::spawn(move || {
@@ -374,7 +388,7 @@ impl App {
         let border = if active { ACCENT } else { MUTED.gamma_multiply(0.4) };
         ui.painter()
             .rect(rect, 14.0, fill, egui::Stroke::new(1.5, border));
-        let title = if dragging { "Отпустите, чтобы добавить" } else { "Перетащите видео сюда" };
+        let title = if dragging { "Отпустите, чтобы добавить" } else { "Перетащите видео или музыку" };
         ui.painter().text(
             rect.center() - egui::vec2(0.0, 11.0),
             egui::Align2::CENTER_CENTER,
@@ -401,37 +415,69 @@ impl App {
     }
 
     fn file_list(&mut self, ui: &mut egui::Ui) {
-        let mut swap = None;
-        let mut remove = None;
+        if self.files.is_empty() {
+            return;
+        }
+        let any = self.files.iter().any(|c| c.sound);
+        let text = if any { "Отключить звук везде" } else { "Включить звук везде" };
+        if ui.button(text).clicked() {
+            self.files.iter_mut().for_each(|c| c.sound = !any);
+        }
+
+        let (mut moved, mut remove) = (None, None);
         let count = self.files.len();
-        for (i, file) in self.files.iter().enumerate() {
-            egui::Frame::none()
+        for (i, clip) in self.files.iter_mut().enumerate() {
+            let row = egui::Frame::none()
                 .fill(CARD)
                 .rounding(10.0)
                 .inner_margin(10.0)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        let (r, handle) =
+                            ui.allocate_exact_size(egui::vec2(14.0, 18.0), egui::Sense::drag());
+                        for dy in [-4.0, 0.0, 4.0] {
+                            ui.painter().hline(r.x_range(), r.center().y + dy, (1.5, MUTED));
+                        }
+                        handle.dnd_set_drag_payload(i);
+                        handle.on_hover_cursor(egui::CursorIcon::Grab);
                         ui.colored_label(ACCENT, format!("{:02}", i + 1));
+                        if speaker(ui, clip.id, clip.sound).clicked() {
+                            clip.sound = !clip.sound;
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("×").clicked() {
                                 remove = Some(i);
                             }
                             if ui.add_enabled(i + 1 < count, egui::Button::new("⏷").small()).clicked() {
-                                swap = Some((i, i + 1));
+                                moved = Some((i, i + 1));
                             }
                             if ui.add_enabled(i > 0, egui::Button::new("⏶").small()).clicked() {
-                                swap = Some((i, i - 1));
+                                moved = Some((i, i - 1));
                             }
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                let name = file.file_name().unwrap_or_default().to_string_lossy();
-                                ui.add(egui::Label::new(name.as_ref()).truncate());
+                                let name = clip.path.file_name().unwrap_or_default().to_string_lossy();
+                                let label = egui::Label::new(name.as_ref())
+                                    .truncate()
+                                    .selectable(false)
+                                    .sense(egui::Sense::drag());
+                                ui.add(label).dnd_set_drag_payload(i);
                             });
                         });
                     });
-                });
+                })
+                .response;
+            if row.dnd_hover_payload::<usize>().is_some() {
+                ui.painter().rect_stroke(row.rect, 10.0, (2.0, ACCENT));
+            }
+            if let Some(from) = row.dnd_release_payload::<usize>() {
+                moved = Some((*from, i));
+            }
         }
-        if let Some((a, b)) = swap {
-            self.files.swap(a, b);
+        if let Some((from, to)) = moved {
+            if from < count {
+                let clip = self.files.remove(from);
+                self.files.insert(to, clip);
+            }
         }
         if let Some(i) = remove {
             self.files.remove(i);
@@ -441,9 +487,9 @@ impl App {
     fn settings_panel(&mut self, ui: &mut egui::Ui) {
         let s = &mut self.settings;
 
-        ui.separator();
+        ui.label("Музыка");
         ui.horizontal(|ui| {
-            if ui.button("♫ Добавить музыку").clicked() {
+            if ui.button("♫ Добавить").clicked() {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("Музыка", &AUDIO_EXT)
                     .pick_file()
@@ -459,55 +505,125 @@ impl App {
             let name = music.file_name().unwrap_or_default().to_string_lossy();
             ui.add(egui::Label::new(name.as_ref()).truncate());
         }
-        ui.checkbox(&mut s.keep_audio, "Звук самих видео");
 
-        ui.separator();
-        for (label, value, min, max) in [
-            ("Переход", &mut s.transition, 0.2, 3.0),
-            ("Затухание", &mut s.fade, 0.5, 5.0),
-        ] {
-            ui.horizontal(|ui| {
-                ui.label(label);
-                ui.add(number(value, min, max).suffix(" с"));
-            });
-        }
-
-        egui::ComboBox::from_label("Разрешение")
-            .selected_text(format!("{}p", s.short_side))
-            .show_ui(ui, |ui| {
-                for (value, label) in
-                    [(720, "720p HD"), (1080, "1080p Full HD"), (1440, "1440p 2K"), (2160, "2160p 4K")]
-                {
-                    ui.selectable_value(&mut s.short_side, value, label);
-                }
-            });
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut s.vertical, false, "16:9");
-            ui.selectable_value(&mut s.vertical, true, "9:16");
+        ui.label("Переход, с");
+        ui.horizontal_wrapped(|ui| {
+            chips(ui, &mut s.transition, &[(0.5, "0,5"), (1.0, "1"), (1.5, "1,5"), (2.0, "2")]);
+            ui.add(number(&mut s.transition, 0.2, 3.0));
         });
-        egui::ComboBox::from_label("Кадр/с")
-            .selected_text(s.fps.to_string())
-            .show_ui(ui, |ui| {
-                for value in [24, 25, 30, 50, 60] {
-                    ui.selectable_value(&mut s.fps, value, value.to_string());
-                }
-            });
-
-        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            chips(ui, &mut s.through_black, &[(false, "Перекрёстный"), (true, "Через затемнение")]);
+        });
+        ui.label("Затухание в конце, с");
+        ui.horizontal_wrapped(|ui| {
+            chips(ui, &mut s.fade, &[(1.0, "1"), (2.0, "2"), (3.0, "3"), (5.0, "5")]);
+            ui.add(number(&mut s.fade, 0.5, 5.0));
+        });
+        ui.label("Разрешение");
+        ui.horizontal_wrapped(|ui| {
+            chips(ui, &mut s.short_side, &[(720, "720p"), (1080, "1080p"), (1440, "2K"), (2160, "4K")]);
+        });
+        ui.label("Формат");
+        ui.horizontal_wrapped(|ui| {
+            chips(ui, &mut s.vertical, &[(false, "16:9"), (true, "9:16")]);
+        });
+        ui.label("Кадр/с");
+        ui.horizontal_wrapped(|ui| {
+            chips(ui, &mut s.fps, &[(24, "24"), (25, "25"), (30, "30"), (50, "50"), (60, "60")]);
+        });
         ui.label("Сжатие");
-        for (i, (name, description, _)) in LEVELS.iter().enumerate() {
-            ui.radio_value(&mut s.level, i, *name);
-            ui.colored_label(MUTED, *description);
-        }
-        ui.radio_value(&mut s.level, CUSTOM, "Свой битрейт");
-        ui.horizontal(|ui| {
-            let mut value = s.mbps();
-            if ui.add(number(&mut value, 0.5, 200.0).suffix(" Мбит/с")).changed() {
-                s.custom_mbps = value;
-                s.level = CUSTOM;
-            }
+        ui.horizontal_wrapped(|ui| {
+            chips(
+                ui,
+                &mut s.level,
+                &[(0, "Максимум"), (1, "Высокое"), (2, "Среднее"), (3, "Сильное"), (CUSTOM, "Своё")],
+            );
         });
+        let description = LEVELS.get(s.level).map_or("Свой битрейт", |l| l.1);
+        ui.colored_label(MUTED, description);
+        let mut value = s.mbps();
+        if ui.add(number(&mut value, 0.5, 200.0).suffix(" Мбит/с")).changed() {
+            s.custom_mbps = value;
+            s.level = CUSTOM;
+        }
     }
+}
+
+fn mix(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    let f = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t) as u8;
+    egui::Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
+}
+
+/// Горизонтальный ряд кнопок-блоков с плавной подсветкой выбранной
+fn chips<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)]) {
+    for &(option, text) in options {
+        let font = egui::FontId::proportional(14.0);
+        let galley = ui
+            .painter()
+            .layout_no_wrap(text.to_string(), font, egui::Color32::PLACEHOLDER);
+        let size = galley.size() + egui::vec2(24.0, 14.0);
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        if response.clicked() {
+            *value = option;
+        }
+        let t = ui.ctx().animate_bool_with_time(response.id, *value == option, 0.2);
+        let base = if response.hovered() { mix(CARD, ACCENT, 0.15) } else { CARD };
+        let fill = mix(base, ACCENT, t * 0.45);
+        let border = mix(CARD, ACCENT, t);
+        ui.painter().rect(rect, 9.0, fill, egui::Stroke::new(1.5, border));
+        let color = mix(MUTED, egui::Color32::WHITE, t);
+        ui.painter()
+            .galley(rect.center() - galley.size() / 2.0, galley, color);
+        response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+}
+
+/// Значок динамика: зелёный — звук есть, красный перечёркнутый — выключен
+fn speaker(ui: &mut egui::Ui, id: u64, on: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(22.0, 18.0), egui::Sense::click());
+    let t = ui
+        .ctx()
+        .animate_bool_with_time(egui::Id::new(("sound", id)), on, 0.25);
+    let color = mix(
+        egui::Color32::from_rgb(235, 87, 87),
+        egui::Color32::from_rgb(76, 201, 120),
+        t,
+    );
+    let at = |x: f32, y: f32| rect.min + egui::vec2(x, y);
+    let painter = ui.painter();
+    painter.rect_filled(egui::Rect::from_min_max(at(2.0, 6.0), at(6.0, 12.0)), 0.0, color);
+    painter.add(egui::Shape::convex_polygon(
+        vec![at(6.0, 6.0), at(11.0, 2.0), at(11.0, 16.0), at(6.0, 12.0)],
+        color,
+        egui::Stroke::NONE,
+    ));
+    let waves = egui::Stroke::new(1.5, color.gamma_multiply(t));
+    painter.add(egui::Shape::line(vec![at(14.0, 6.0), at(15.5, 9.0), at(14.0, 12.0)], waves));
+    painter.add(egui::Shape::line(vec![at(17.0, 3.0), at(20.0, 9.0), at(17.0, 15.0)], waves));
+    // Перечёркивающая линия "вырастает" при выключении
+    if t < 1.0 {
+        let end = at(2.0, 2.0) + egui::vec2(18.0, 14.0) * (1.0 - t);
+        painter.line_segment([at(2.0, 2.0), end], (2.0, color));
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if on { "Выключить звук" } else { "Включить звук" })
+}
+
+/// Открывает Проводник или Finder с выделенным файлом
+fn reveal(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        Command::new("explorer")
+            .raw_arg(format!("/select,\"{}\"", path.display()))
+            .spawn()?;
+    }
+    #[cfg(target_os = "macos")]
+    Command::new("open").arg("-R").arg(path).spawn()?;
+    #[cfg(not(any(windows, target_os = "macos")))]
+    Command::new("xdg-open").arg(path.parent().unwrap_or(path)).spawn()?;
+    Ok(())
 }
 
 /// Числовое поле: щёлкните и введите значение с клавиатуры
@@ -527,7 +643,11 @@ impl eframe::App for App {
                 Msg::Done(result) => {
                     self.job = None;
                     self.status = match result {
-                        Ok(path) => format!("Готово: {}", path.display()),
+                        Ok(path) => {
+                            let text = format!("Готово: {}", path.display());
+                            self.result = Some(path);
+                            text
+                        }
                         Err(e) => e,
                     };
                 }
@@ -576,6 +696,13 @@ impl eframe::App for App {
                     ui.add(egui::ProgressBar::new(self.progress).fill(ACCENT).show_percentage());
                 }
                 ui.colored_label(MUTED, &self.status);
+                if let Some(path) = &self.result {
+                    if ui.button("Показать файл").clicked() {
+                        if let Err(e) = reveal(path) {
+                            self.status = format!("Не удалось открыть папку: {e}");
+                        }
+                    }
+                }
             });
         });
     }

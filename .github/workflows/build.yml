@@ -1,0 +1,55 @@
+name: build
+on: [push, workflow_dispatch]
+
+env:
+  FF: https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - shell: bash
+        run: |
+          mkdir bin
+          curl -fL "$FF/ffmpeg-win32-x64.gz" | gzip -d > bin/ffmpeg.exe
+          RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --features embed
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Windows-exe
+          path: target/release/video_merger.exe
+
+  mac:
+    strategy:
+      matrix:
+        include:
+          - { os: macos-14, ff: arm64, name: AppleSilicon }
+          - { os: macos-15-intel, ff: x64, name: Intel }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          cargo build --release
+          APP="dmg/VideoMerger.app/Contents"
+          mkdir -p "$APP/MacOS"
+          cp target/release/video_merger "$APP/MacOS/"
+          curl -fL "$FF/ffmpeg-darwin-${{ matrix.ff }}.gz" | gzip -d > "$APP/MacOS/ffmpeg"
+          chmod +x "$APP/MacOS/ffmpeg"
+          cat > "$APP/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <plist version="1.0"><dict>
+            <key>CFBundleName</key><string>VideoMerger</string>
+            <key>CFBundleIdentifier</key><string>local.videomerger</string>
+            <key>CFBundleExecutable</key><string>video_merger</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>0.1.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict></plist>
+          PLIST
+          codesign --force --deep --sign - dmg/VideoMerger.app
+          ln -s /Applications dmg/Applications
+          hdiutil create -volname VideoMerger -srcfolder dmg -format UDZO VideoMerger-${{ matrix.name }}.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Mac-${{ matrix.name }}-dmg
+          path: VideoMerger-${{ matrix.name }}.dmg

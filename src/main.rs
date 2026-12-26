@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use eframe::egui;
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -17,6 +18,10 @@ const LEVELS: [(&str, &str, f64); 4] = [
     ("Сильное сжатие", "Маленький файл, в движении заметны артефакты", 0.04),
 ];
 const CUSTOM: usize = LEVELS.len();
+/// Пресеты целевого веса файла в мегабайтах. В Settings::level идут сразу после «Своё»
+const LIMITS: [f64; 2] = [15.0, 50.0];
+/// Самый короткий кусок, который можно оставить при обрезке, в секундах
+const MIN_CLIP: f64 = 0.5;
 
 /// Windows: FFmpeg зашит внутрь exe и при первом запуске распаковывается во временную папку.
 #[cfg(all(windows, feature = "embed"))]
@@ -89,8 +94,31 @@ fn probe(path: &Path) -> Result<(f64, bool), String> {
 struct Clip {
     id: u64,
     path: PathBuf,
+    /// Длительность исходного файла
     duration: f64,
     sound: bool,
+    /// Начало и конец оставляемого куска, в секундах
+    start: f64,
+    end: f64,
+    /// Число поворотов на 90° по часовой стрелке: 0–3
+    rotation: u8,
+}
+
+impl Clip {
+    /// Длительность после обрезки
+    fn length(&self) -> f64 {
+        self.end - self.start
+    }
+}
+
+/// Фильтр поворота. Поворот из метаданных телефона FFmpeg применяет сам, это добавка к нему
+fn rotate_filter(rotation: u8) -> &'static str {
+    match rotation {
+        1 => "transpose=1,",
+        2 => "hflip,vflip,",
+        3 => "transpose=2,",
+        _ => "",
+    }
 }
 
 #[derive(Clone)]
@@ -106,21 +134,63 @@ struct Settings {
     level: usize,
     custom_mbps: f64,
     music: Option<PathBuf>,
+    /// 0 — только видео, 50 — поровну, 100 — только музыка
+    balance: f64,
+    music_start: f64,
+    loop_music: bool,
+    /// Трек и его длительность в секундах
+    music_info: Option<(PathBuf, f64)>,
 }
 
 impl Settings {
+    /// Громкость (видео, музыки) от 0 до 1
+    fn volumes(&self) -> (f64, f64) {
+        let b = self.balance / 100.0;
+        ((2.0 * (1.0 - b)).min(1.0), (2.0 * b).min(1.0))
+    }
+
     fn size(&self) -> (u32, u32) {
         let long = self.short_side * 16 / 9;
         if self.vertical { (self.short_side, long) } else { (long, self.short_side) }
     }
 
-    /// Битрейт видео в Мбит/с
-    fn mbps(&self) -> f64 {
+    /// Лимит веса в МБ, если выбран такой пресет
+    fn limit_mb(&self) -> Option<f64> {
+        self.level
+            .checked_sub(CUSTOM + 1)
+            .and_then(|i| LIMITS.get(i).copied())
+    }
+
+    /// Битрейт звука в кбит/с. При жёстком лимите веса звук ужимается вместе с видео
+    fn audio_kbps(&self, seconds: f64) -> f64 {
+        let Some(mb) = self.limit_mb() else { return 192.0 };
+        let total = mb * 8000.0 / seconds.max(0.1);
+        if total < 500.0 {
+            64.0
+        } else if total < 1200.0 {
+            96.0
+        } else {
+            128.0
+        }
+    }
+
+    /// Битрейт видео в Мбит/с. Длина ролика нужна для пресетов веса
+    fn mbps(&self, seconds: f64) -> f64 {
         if self.level == CUSTOM {
             return self.custom_mbps;
         }
         let (w, h) = self.size();
-        f64::from(w * h * self.fps) * LEVELS[self.level].2 / 1e6
+        let pixels = f64::from(w * h * self.fps);
+        match self.limit_mb() {
+            None => pixels * LEVELS[self.level].2 / 1e6,
+            Some(mb) => {
+                // 5% запаса на служебные данные MP4
+                let total = mb * 8000.0 * 0.95 / seconds.max(0.1);
+                let video = (total - self.audio_kbps(seconds)).max(0.0) / 1000.0;
+                // Короткий ролик незачем раздувать выше максимального качества
+                video.min(pixels * LEVELS[0].2 / 1e6)
+            }
+        }
     }
 }
 
@@ -144,17 +214,16 @@ fn merge(
     let t = s.transition;
     let (w, h) = s.size();
     let fps = f64::from(s.fps);
-    let mut cmd = command();
-    cmd.args(["-y", "-v", "error", "-nostats", "-progress", "pipe:1"]);
+    let mut inputs: Vec<OsString> = Vec::new();
 
     let mut filters = Vec::new();
     let mut durations = Vec::new();
 
     for (i, clip) in files.iter().enumerate() {
         let file = &clip.path;
-        let (raw, has_audio) = probe(file)?;
+        let (_, has_audio) = probe(file)?;
         // Длительность, кратная кадру, чтобы переходы не "уплывали"
-        let d = (raw * fps).floor() / fps;
+        let d = (clip.length() * fps).floor() / fps;
         if d <= 0.0 || (n > 1 && d <= 2.0 * t) {
             return Err(format!(
                 "Видео слишком короткое для такого перехода: {}",
@@ -162,10 +231,17 @@ fn merge(
             ));
         }
         durations.push(d);
-        cmd.arg("-i").arg(file);
+        // -ss и -t перед -i обрезают и видео, и звук
+        inputs.push("-ss".into());
+        inputs.push(format!("{:.3}", clip.start).into());
+        inputs.push("-t".into());
+        inputs.push(format!("{:.3}", clip.length()).into());
+        inputs.push("-i".into());
+        inputs.push(file.into());
 
+        let rotate = rotate_filter(clip.rotation);
         filters.push(format!(
-            "[{i}:v:0]scale={w}:{h}:force_original_aspect_ratio=decrease,\
+            "[{i}:v:0]{rotate}scale={w}:{h}:force_original_aspect_ratio=decrease,\
              pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=yuv420p,\
              tpad=stop_mode=clone:stop_duration=1,trim=duration={d:.6},\
              setpts=PTS-STARTPTS,settb=AVTB[v{i}]"
@@ -198,17 +274,30 @@ fn merge(
         total += durations[i] - t;
     }
 
-    // Музыка повторяется, если она короче видео, и обрезается по его концу
     if let Some(music) = &s.music {
-        cmd.args(["-stream_loop", "-1"]).arg("-i").arg(music);
+        let (length, _) = probe(music)?;
+        let from = s.music_start.min((length - 1.0).max(0.0));
+        let (video_volume, music_volume) = s.volumes();
+        // Повторяем кусок от выбранной секунды столько раз, сколько нужно
+        let looping = if s.loop_music {
+            let times = (total / (length - from).max(0.5)).ceil();
+            format!("aloop=loop={times:.0}:size=2147483647,")
+        } else {
+            String::new()
+        };
+        inputs.push("-i".into());
+        inputs.push(music.into());
         filters.push(format!(
             "[{n}:a:0]aresample=48000,aformat=sample_rates=48000:channel_layouts=stereo,\
-             atrim=duration={total:.6},asetpts=PTS-STARTPTS[music]"
+             atrim=start={from:.3},asetpts=PTS-STARTPTS,{looping}volume={music_volume:.3},\
+             apad,atrim=duration={total:.6},asetpts=N/SR/TB[music]"
         ));
-        filters.push(format!(
-            "[{audio}][music]amix=inputs=2:duration=first:normalize=0,\
+        filters.push(format!("[{audio}]volume={video_volume:.3}[voice]"));
+        filters.push(
+            "[voice][music]amix=inputs=2:duration=first:normalize=0,\
              alimiter=limit=0.95:level=false[mix]"
-        ));
+                .to_string(),
+        );
         audio = "mix".to_string();
     }
 
@@ -218,72 +307,164 @@ fn merge(
     filters.push(format!("[{video}]fade=t=out:st={start:.6}:d={fade:.3}[vout]"));
     filters.push(format!("[{audio}]afade=t=out:st={start:.6}:d={fade:.3}[aout]"));
 
-    let mut child = cmd
-        .arg("-filter_complex")
-        .arg(filters.join(";"))
-        .args(["-map", "[vout]", "-map", "[aout]"])
-        .args(["-c:v", "libx264", "-preset", "medium", "-b:v"])
-        .arg(format!("{:.0}k", s.mbps() * 1000.0))
-        .arg("-maxrate")
-        .arg(format!("{:.0}k", s.mbps() * 1500.0))
-        .arg("-bufsize")
-        .arg(format!("{:.0}k", s.mbps() * 2000.0))
-        .args(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"])
-        .arg(output)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Не удалось запустить ffmpeg: {e}"))?;
+    let graph = filters.join(";");
+    let audio_kbps = s.audio_kbps(total);
+    let mut video_kbps = s.mbps(total) * 1000.0;
+    let encoder = Encoder { inputs, graph, total, tx, ctx };
 
-    // Ошибки читаем в отдельном потоке, чтобы ffmpeg не завис на полном буфере
-    let mut stderr = child.stderr.take().ok_or("Нет stderr")?;
-    let errors = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr.read_to_end(&mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
-    });
+    let Some(limit) = s.limit_mb() else {
+        return encoder.run(video_kbps, audio_kbps, None, output, (0.0, 1.0));
+    };
 
-    let stdout = child.stdout.take().ok_or("Нет stdout")?;
-    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-        if let Some(us) = line.strip_prefix("out_time_us=") {
-            if let Ok(us) = us.parse::<f64>() {
-                let _ = tx.send(Msg::Progress((us / 1e6 / total).clamp(0.0, 1.0) as f32));
-                ctx.request_repaint();
+    // Под заданный вес кодируем в два прохода: так размер получается точным
+    let limit_bytes = limit * 1e6;
+    let logs = std::env::temp_dir().join(format!("video_merger-pass-{}", std::process::id()));
+    std::fs::create_dir_all(&logs).map_err(|e| format!("Нет доступа к временной папке: {e}"))?;
+    let log = logs.join("x264");
+    let mut size = 0.0;
+    let mut result = Ok(());
+    // Если файл всё же вышел больше лимита, снижаем битрейт и повторяем
+    for _ in 0..3 {
+        if video_kbps < 50.0 {
+            result = Err(format!(
+                "Ролик слишком длинный, чтобы уложить его в {limit:.0} МБ. Обрежьте клипы или выберите другое сжатие"
+            ));
+            break;
+        }
+        result = encoder
+            .run(video_kbps, audio_kbps, Some((1, log.as_path())), output, (0.0, 0.5))
+            .and_then(|_| {
+                encoder.run(video_kbps, audio_kbps, Some((2, log.as_path())), output, (0.5, 0.5))
+            });
+        if result.is_err() {
+            break;
+        }
+        size = std::fs::metadata(output).map_err(|e| e.to_string())?.len() as f64;
+        if size <= limit_bytes {
+            break;
+        }
+        video_kbps *= limit_bytes / size * 0.97;
+    }
+    let _ = std::fs::remove_dir_all(&logs);
+    result?;
+    if size > limit_bytes {
+        return Err(format!(
+            "Файл сохранён, но весит {:.1} МБ вместо {limit:.0}. Выберите 720p или обрежьте клипы",
+            size / 1e6
+        ));
+    }
+    Ok(())
+}
+
+/// Всё, что не меняется между проходами кодирования
+struct Encoder<'a> {
+    inputs: Vec<OsString>,
+    graph: String,
+    total: f64,
+    tx: &'a Sender<Msg>,
+    ctx: &'a egui::Context,
+}
+
+impl Encoder<'_> {
+    /// Один запуск FFmpeg. `pass` — номер прохода и файл статистики,
+    /// `span` — какую часть полосы прогресса занимает запуск
+    fn run(
+        &self,
+        video_kbps: f64,
+        audio_kbps: f64,
+        pass: Option<(u8, &Path)>,
+        output: &Path,
+        span: (f64, f64),
+    ) -> Result<(), String> {
+        let mut cmd = command();
+        cmd.args(["-y", "-v", "error", "-nostats", "-progress", "pipe:1"])
+            .args(&self.inputs)
+            .arg("-filter_complex")
+            .arg(&self.graph)
+            .args(["-map", "[vout]", "-map", "[aout]"])
+            .args(["-c:v", "libx264", "-preset", "medium", "-b:v"])
+            .arg(format!("{video_kbps:.0}k"))
+            .arg("-maxrate")
+            .arg(format!("{:.0}k", video_kbps * 1.5))
+            .arg("-bufsize")
+            .arg(format!("{:.0}k", video_kbps * 2.0))
+            .args(["-c:a", "aac", "-b:a"])
+            .arg(format!("{audio_kbps:.0}k"));
+        if let Some((number, log)) = pass {
+            cmd.arg("-pass").arg(number.to_string()).arg("-passlogfile").arg(log);
+        }
+        // Первый проход только собирает статистику, файл не пишется
+        if matches!(pass, Some((1, _))) {
+            cmd.args(["-f", "null", "-"]);
+        } else {
+            cmd.args(["-movflags", "+faststart"]).arg(output);
+        }
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Не удалось запустить ffmpeg: {e}"))?;
+
+        // Ошибки читаем в отдельном потоке, чтобы ffmpeg не завис на полном буфере
+        let mut stderr = child.stderr.take().ok_or("Нет stderr")?;
+        let errors = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+
+        let stdout = child.stdout.take().ok_or("Нет stdout")?;
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(us) = line.strip_prefix("out_time_us=") {
+                if let Ok(us) = us.parse::<f64>() {
+                    let done = (us / 1e6 / self.total).clamp(0.0, 1.0);
+                    let _ = self.tx.send(Msg::Progress((span.0 + done * span.1) as f32));
+                    self.ctx.request_repaint();
+                }
             }
         }
-    }
 
-    let status = child.wait().map_err(|e| e.to_string())?;
-    let log = errors.join().unwrap_or_default();
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("Ошибка FFmpeg:\n{log}"))
+        let status = child.wait().map_err(|e| e.to_string())?;
+        let log = errors.join().unwrap_or_default();
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("Ошибка FFmpeg:\n{log}"))
+        }
     }
 }
 
 const THUMB: usize = 96;
 const PREVIEW_FPS: f64 = 10.0;
 
-/// Кадры первых секунд клипа: первый служит превью, все вместе проигрываются при наведении
+/// Кадры первых секунд клипа (с учётом обрезки и поворота): первый служит превью, все вместе проигрываются при наведении
 struct Preview {
+    /// Для какой обрезки и поворота сделаны кадры
+    key: FrameKey,
     rx: Receiver<Vec<u8>>,
     frames: Vec<egui::TextureHandle>,
     hover_since: Option<f64>,
 }
 
 impl Preview {
-    fn start(path: &Path, ctx: &egui::Context) -> Self {
+    fn start(clip: &Clip, ctx: &egui::Context) -> Self {
         let (tx, rx) = channel();
-        let (path, ctx) = (path.to_path_buf(), ctx.clone());
+        let (path, ctx) = (clip.path.clone(), ctx.clone());
+        let (from, rotation) = (clip.start, clip.rotation);
+        let seconds = clip.length().min(5.0);
         thread::spawn(move || {
+            let rotate = rotate_filter(rotation);
             let filter = format!(
-                "fps={PREVIEW_FPS},scale={THUMB}:{THUMB}:force_original_aspect_ratio=increase,\
+                "{rotate}fps={PREVIEW_FPS},scale={THUMB}:{THUMB}:force_original_aspect_ratio=increase,\
                  crop={THUMB}:{THUMB}"
             );
             let child = command()
-                .args(["-v", "error", "-t", "5", "-i"])
+                .args(["-v", "error", "-ss"])
+                .arg(format!("{from:.3}"))
+                .arg("-t")
+                .arg(format!("{seconds:.3}"))
+                .arg("-i")
                 .arg(path)
                 .args(["-an", "-vf", filter.as_str()])
                 .args(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"])
@@ -300,16 +481,17 @@ impl Preview {
             }
             let _ = child.wait();
         });
-        Self { rx, frames: Vec::new(), hover_since: None }
+        let key = frame_key(clip.start, clip.rotation);
+        Self { key, rx, frames: Vec::new(), hover_since: None }
     }
 
-    fn show(&mut self, ui: &mut egui::Ui) {
+    fn show(&mut self, ui: &mut egui::Ui) -> egui::Response {
         while let Ok(data) = self.rx.try_recv() {
             let image = egui::ColorImage::from_rgba_unmultiplied([THUMB, THUMB], &data);
             let texture = ui.ctx().load_texture("preview", image, egui::TextureOptions::LINEAR);
             self.frames.push(texture);
         }
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::hover());
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::click());
         let now = ui.input(|i| i.time);
         let mut index = 0;
         if response.hovered() && !self.frames.is_empty() {
@@ -324,11 +506,86 @@ impl Preview {
         if let Some(texture) = self.frames.get(index) {
             egui::Image::new(texture).rounding(8.0).paint_at(ui, rect);
         }
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Обрезать и повернуть")
     }
+}
+
+const STILL: usize = 176;
+
+/// Время в миллисекундах и поворот: по ним видно, устарел ли кадр
+type FrameKey = (u64, u8);
+
+fn frame_key(time: f64, rotation: u8) -> FrameKey {
+    ((time * 1000.0) as u64, rotation)
+}
+
+/// Один кадр в точке реза. Одновременно работает не больше одного FFmpeg
+#[derive(Default)]
+struct Still {
+    loaded: Option<FrameKey>,
+    pending: Option<(FrameKey, Receiver<Vec<u8>>)>,
+    texture: Option<egui::TextureHandle>,
+}
+
+impl Still {
+    fn show(&mut self, ui: &mut egui::Ui, path: &Path, time: f64, rotation: u8) {
+        if let Some((key, rx)) = &self.pending {
+            if let Ok(data) = rx.try_recv() {
+                if data.len() == STILL * STILL * 4 {
+                    let image = egui::ColorImage::from_rgba_unmultiplied([STILL, STILL], &data);
+                    let options = egui::TextureOptions::LINEAR;
+                    self.texture = Some(ui.ctx().load_texture("still", image, options));
+                }
+                self.loaded = Some(*key);
+                self.pending = None;
+            }
+        }
+        let wanted = frame_key(time, rotation);
+        if self.pending.is_none() && self.loaded != Some(wanted) {
+            let (tx, rx) = channel();
+            let (path, ctx) = (path.to_path_buf(), ui.ctx().clone());
+            thread::spawn(move || {
+                let rotate = rotate_filter(rotation);
+                let filter = format!(
+                    "{rotate}scale={STILL}:{STILL}:force_original_aspect_ratio=decrease,\
+                     pad={STILL}:{STILL}:(ow-iw)/2:(oh-ih)/2:color=0x121318"
+                );
+                let data = command()
+                    .args(["-v", "error", "-ss"])
+                    .arg(format!("{time:.3}"))
+                    .arg("-i")
+                    .arg(path)
+                    .args(["-frames:v", "1", "-an", "-vf", filter.as_str()])
+                    .args(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"])
+                    .stdin(Stdio::null())
+                    .output()
+                    .map_or_else(|_| Vec::new(), |out| out.stdout);
+                let _ = tx.send(data);
+                ctx.request_repaint();
+            });
+            self.pending = Some((wanted, rx));
+        }
+        let size = egui::Vec2::splat(STILL as f32);
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        ui.painter().rect_filled(rect, 8.0, CARD);
+        if let Some(texture) = &self.texture {
+            egui::Image::new(texture).rounding(8.0).paint_at(ui, rect);
+        }
+    }
+}
+
+/// Открытое окно обрезки
+struct Editor {
+    id: u64,
+    first: Still,
+    last: Still,
 }
 
 struct App {
     previews: std::collections::HashMap<u64, Preview>,
+    editing: Option<Editor>,
     files: Vec<Clip>,
     next_id: u64,
     result: Option<PathBuf>,
@@ -343,6 +600,7 @@ impl Default for App {
         Self {
             files: Vec::new(),
             previews: Default::default(),
+            editing: None,
             next_id: 0,
             result: None,
             settings: Settings {
@@ -357,6 +615,10 @@ impl Default for App {
                 level: 1,
                 custom_mbps: 8.0,
                 music: None,
+                balance: 15.0,
+                music_start: 0.0,
+                loop_music: true,
+                music_info: None,
             },
             progress: 0.0,
             status: String::new(),
@@ -408,7 +670,15 @@ impl App {
                     Ok((duration, _)) => {
                         self.next_id += 1;
                         let id = self.next_id;
-                        self.files.push(Clip { id, path, duration, sound: true });
+                        self.files.push(Clip {
+                            id,
+                            path,
+                            duration,
+                            sound: true,
+                            start: 0.0,
+                            end: duration,
+                            rotation: 0,
+                        });
                         self.status.clear();
                     }
                     Err(e) => self.status = e,
@@ -417,13 +687,19 @@ impl App {
         }
     }
 
+    /// Длительность результата в секундах
+    fn total_length(&self) -> f64 {
+        let sum: f64 = self.files.iter().map(Clip::length).sum();
+        let overlap = self.files.len().saturating_sub(1) as f64 * self.settings.transition;
+        (sum - overlap).max(0.0)
+    }
+
     /// Примерные длительность (с) и размер (МБ) результата
     fn estimate(&self) -> (f64, f64) {
         let s = &self.settings;
-        let sum: f64 = self.files.iter().map(|c| c.duration).sum();
-        let overlap = self.files.len().saturating_sub(1) as f64 * s.transition;
-        let total = (sum - overlap).max(0.0);
-        (total, (s.mbps() * 1e6 + 192_000.0) * total / 8.0 / 1e6)
+        let total = self.total_length();
+        let kbps = s.mbps(total) * 1000.0 + s.audio_kbps(total);
+        (total, kbps * total / 8000.0)
     }
 
     fn start(&mut self, ctx: &egui::Context) {
@@ -503,7 +779,7 @@ impl App {
             });
         });
 
-        let (mut moved, mut remove) = (None, None);
+        let (mut moved, mut remove, mut edit) = (None, None, None);
         let count = self.files.len();
         for (i, clip) in self.files.iter_mut().enumerate() {
             let row = egui::Frame::none()
@@ -526,10 +802,20 @@ impl App {
                         if speaker(ui, clip.id, clip.sound).clicked() {
                             clip.sound = !clip.sound;
                         }
-                        self.previews
+                        // Превью переделываем, когда ползунок уже отпущен
+                        let key = frame_key(clip.start, clip.rotation);
+                        let released = !ui.input(|i| i.pointer.any_down());
+                        if released && self.previews.get(&clip.id).is_some_and(|p| p.key != key) {
+                            self.previews.remove(&clip.id);
+                        }
+                        let thumb = self
+                            .previews
                             .entry(clip.id)
-                            .or_insert_with(|| Preview::start(&clip.path, ui.ctx()))
+                            .or_insert_with(|| Preview::start(clip, ui.ctx()))
                             .show(ui);
+                        if thumb.clicked() {
+                            edit = Some(clip.id);
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let ghost = |text: &str| {
                                 egui::Button::new(egui::RichText::new(text).color(MUTED))
@@ -539,7 +825,10 @@ impl App {
                             if ui.add(ghost("×")).clicked() {
                                 remove = Some(i);
                             }
-                            ui.add_space(14.0);
+                            if scissors(ui).clicked() {
+                                edit = Some(clip.id);
+                            }
+                            ui.add_space(6.0);
                             if ui.add_enabled(i + 1 < count, ghost("⏷")).clicked() {
                                 moved = Some((i, i + 1));
                             }
@@ -553,10 +842,21 @@ impl App {
                                 let label = egui::Label::new(name.as_ref())
                                     .truncate()
                                     .selectable(false)
-                                    .sense(egui::Sense::drag());
-                                ui.add(label).dnd_set_drag_payload(i);
-                                let seconds = clip.duration.round() as u64;
-                                let time = format!("{}:{:02}", seconds / 60, seconds % 60);
+                                    .sense(egui::Sense::click_and_drag());
+                                let response = ui.add(label);
+                                response.dnd_set_drag_payload(i);
+                                if response.clicked() {
+                                    edit = Some(clip.id);
+                                }
+                                let seconds = clip.length().round() as u64;
+                                let mut time = format!("{}:{:02}", seconds / 60, seconds % 60);
+                                if clip.start > 0.0 || clip.end < clip.duration {
+                                    time.push_str("  •  обрезано");
+                                }
+                                if clip.rotation > 0 {
+                                    let degrees = u16::from(clip.rotation) * 90;
+                                    time.push_str(&format!("  •  поворот {degrees}°"));
+                                }
                                 ui.label(egui::RichText::new(time).small().color(MUTED));
                             });
                         });
@@ -578,6 +878,63 @@ impl App {
         }
         if let Some(i) = remove {
             self.files.remove(i);
+        }
+        if let Some(id) = edit {
+            self.editing = Some(Editor { id, first: Still::default(), last: Still::default() });
+        }
+    }
+
+    /// Окно обрезки и поворота
+    fn trim_window(&mut self, ctx: &egui::Context) {
+        let Some(editor) = &mut self.editing else { return };
+        let Some(clip) = self.files.iter_mut().find(|c| c.id == editor.id) else {
+            self.editing = None;
+            return;
+        };
+        let (mut open, mut done) = (true, false);
+        egui::Window::new("Обрезка и поворот")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_width(STILL as f32 * 2.0 + 8.0);
+                let name = clip.path.file_name().unwrap_or_default().to_string_lossy();
+                ui.add(egui::Label::new(name.as_ref()).truncate());
+
+                ui.horizontal(|ui| {
+                    editor.first.show(ui, &clip.path, clip.start, clip.rotation);
+                    // Ровно в конце файла кадра уже нет, берём чуть раньше
+                    let last = (clip.end - 0.1).max(clip.start);
+                    editor.last.show(ui, &clip.path, last, clip.rotation);
+                });
+
+                let gap = MIN_CLIP.min(clip.duration);
+                ui.spacing_mut().slider_width = 250.0;
+                ui.colored_label(MUTED, "Начало");
+                if ui.add(time_slider(&mut clip.start, clip.duration)).changed() {
+                    clip.start = clip.start.min(clip.end - gap).max(0.0);
+                }
+                ui.colored_label(MUTED, "Конец");
+                if ui.add(time_slider(&mut clip.end, clip.duration)).changed() {
+                    clip.end = clip.end.max(clip.start + gap).min(clip.duration);
+                }
+                ui.label(format!("Останется {} из {}", clock(clip.length()), clock(clip.duration)));
+
+                ui.horizontal(|ui| {
+                    if ui.button("Повернуть на 90°").clicked() {
+                        clip.rotation = (clip.rotation + 1) % 4;
+                    }
+                    if ui.button("Сбросить").clicked() {
+                        (clip.start, clip.end, clip.rotation) = (0.0, clip.duration, 0);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        done = ui.button("Готово").clicked();
+                    });
+                });
+            });
+        if !open || done || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.editing = None;
         }
     }
 
@@ -627,6 +984,50 @@ impl App {
         }
     }
 
+    fn music_options(&mut self, ui: &mut egui::Ui) {
+        let s = &mut self.settings;
+        let Some(path) = s.music.clone() else {
+            s.music_info = None;
+            return;
+        };
+        if s.music_info.as_ref().map(|m| &m.0) != Some(&path) {
+            let length = probe(&path).map_or(0.0, |p| p.0);
+            s.music_info = Some((path, length));
+            s.music_start = 0.0;
+        }
+        let last = s.music_info.as_ref().map_or(0.0, |m| (m.1 - 1.0).max(0.0));
+        ui.spacing_mut().slider_width = ui.available_width() - 8.0;
+
+        let (video, music) = s.volumes();
+        ui.horizontal(|ui| {
+            ui.colored_label(MUTED, format!("Звук видео {:.0}%", video * 100.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.colored_label(MUTED, format!("Музыка {:.0}%", music * 100.0));
+            });
+        });
+        ui.add(egui::Slider::new(&mut s.balance, 0.0..=100.0).show_value(false));
+
+        ui.horizontal(|ui| {
+            ui.colored_label(MUTED, "Начать музыку с");
+            ui.add(
+                egui::DragValue::new(&mut s.music_start)
+                    .range(0.0..=last)
+                    .speed(1.0)
+                    .custom_formatter(|v, _| {
+                        let v = v as u64;
+                        format!("{}:{:02}", v / 60, v % 60)
+                    })
+                    .custom_parser(|text| {
+                        text.trim().split(':').try_fold(0.0, |total, part| {
+                            part.parse::<f64>().ok().map(|v| total * 60.0 + v)
+                        })
+                    }),
+            );
+        });
+        ui.add(egui::Slider::new(&mut s.music_start, 0.0..=last).show_value(false));
+        ui.checkbox(&mut s.loop_music, "Зациклить, если трек короче видео");
+    }
+
     fn transitions_card(&mut self, ui: &mut egui::Ui) {
         let s = &mut self.settings;
         title(ui, "Переходы и звук");
@@ -641,6 +1042,7 @@ impl App {
     }
 
     fn export_card(&mut self, ui: &mut egui::Ui) {
+        let total = self.total_length();
         let s = &mut self.settings;
         title(ui, "Параметры экспорта");
         ui.colored_label(MUTED, "Формат");
@@ -663,21 +1065,44 @@ impl App {
         ui.horizontal(|ui| {
             ui.colored_label(MUTED, "Сжатие");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let badge = format!("  {:.1} Мбит/с  ", s.mbps());
+                let badge = if s.limit_mb().is_some() && total <= 0.0 {
+                    "  по длине ролика  ".to_string()
+                } else {
+                    format!("  {:.1} Мбит/с  ", s.mbps(total))
+                };
                 ui.label(egui::RichText::new(badge).small().background_color(TRACK));
             });
         });
         let names = ["Максимум", "Высокое", "Среднее", "Сильное", "Своё"];
         if let Some(i) = segmented(ui, "crf", s.level, &names, &[]) {
             if i == CUSTOM {
-                s.custom_mbps = s.mbps();
+                // Без клипов у пресета веса нет битрейта, оставляем прежнее значение
+                if s.limit_mb().is_none() || total > 0.0 {
+                    s.custom_mbps = s.mbps(total).clamp(0.5, 200.0);
+                }
             }
             s.level = i;
         }
+        // Второй ряд: пресеты по весу файла. Пока выбран верхний ряд, здесь ничего не подсвечено
+        let limits: Vec<String> = LIMITS.iter().map(|mb| format!("До {mb:.0} МБ")).collect();
+        let limits: Vec<&str> = limits.iter().map(String::as_str).collect();
+        let selected = s.level.checked_sub(CUSTOM + 1).unwrap_or(usize::MAX);
+        if let Some(i) = segmented(ui, "limit", selected, &limits, &[]) {
+            s.level = CUSTOM + 1 + i;
+        }
         if s.level == CUSTOM {
             ui.add(number(&mut s.custom_mbps, 0.5, 200.0).prefix("✏ ").suffix(" Мбит/с"));
-        } else {
+        } else if s.level < CUSTOM {
             ui.colored_label(MUTED, LEVELS[s.level].1);
+        } else {
+            let (w, h) = s.size();
+            let bits = s.mbps(total) * 1e6 / f64::from(w * h * s.fps);
+            let hint = if total > 0.0 && bits < 0.04 {
+                "Картинка будет размытой: выберите 720p или укоротите клипы"
+            } else {
+                "Битрейт подбирается по длине, кодирование в два прохода (дольше)"
+            };
+            ui.colored_label(MUTED, hint);
         }
     }
 }
@@ -709,9 +1134,11 @@ fn segmented(
     let size = egui::vec2(ui.available_width(), 36.0);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     let width = (rect.width() - 6.0) / labels.len() as f32;
-    let pos = ui
-        .ctx()
-        .animate_value_with_time(ui.id().with(id), selected as f32, 0.2);
+    // selected вне диапазона — не подсвечиваем ничего
+    let pos = (selected < labels.len()).then(|| {
+        ui.ctx()
+            .animate_value_with_time(ui.id().with(id), selected as f32, 0.2)
+    });
     let cell = |i: f32| {
         egui::Rect::from_min_size(
             rect.min + egui::vec2(3.0 + i * width, 3.0),
@@ -720,8 +1147,10 @@ fn segmented(
     };
     let painter = ui.painter();
     painter.rect_filled(rect, 11.0, TRACK);
-    painter.rect_stroke(cell(pos).expand(1.0), 9.0, (2.0, ACCENT.gamma_multiply(0.35)));
-    painter.rect_filled(cell(pos), 8.0, ACCENT);
+    if let Some(pos) = pos {
+        painter.rect_stroke(cell(pos).expand(1.0), 9.0, (2.0, ACCENT.gamma_multiply(0.35)));
+        painter.rect_filled(cell(pos), 8.0, ACCENT);
+    }
     for (i, label) in labels.iter().enumerate() {
         let color = if i == selected { egui::Color32::WHITE } else { MUTED };
         let mut center = cell(i as f32).center();
@@ -806,6 +1235,40 @@ fn speaker(ui: &mut egui::Ui, id: u64, on: bool) -> egui::Response {
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(if on { "Выключить звук" } else { "Включить звук" })
+}
+
+/// Значок ножниц, нарисованный линиями, чтобы не зависеть от шрифта
+fn scissors(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(24.0, 26.0), egui::Sense::click());
+    let color = if response.hovered() { egui::Color32::WHITE } else { MUTED };
+    let stroke = egui::Stroke::new(1.4, color);
+    let c = rect.center();
+    let painter = ui.painter();
+    for side in [-1.0, 1.0] {
+        let ring = c + egui::vec2(-5.0, 4.0 * side);
+        painter.circle_stroke(ring, 2.5, stroke);
+        painter.line_segment([ring + egui::vec2(2.0, -side), c + egui::vec2(8.0, -5.0 * side)], stroke);
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Обрезать и повернуть")
+}
+
+/// Секунды в виде 1:05,3
+fn clock(seconds: f64) -> String {
+    let tenths = (seconds * 10.0).round() as u64;
+    format!("{}:{:02},{}", tenths / 600, tenths / 10 % 60, tenths % 10)
+}
+
+/// Ползунок времени; значение можно ввести и с клавиатуры (секунды или м:сс)
+fn time_slider(value: &mut f64, max: f64) -> egui::Slider<'_> {
+    egui::Slider::new(value, 0.0..=max)
+        .custom_formatter(|v, _| clock(v))
+        .custom_parser(|text| {
+            text.trim().replace(',', ".").split(':').try_fold(0.0, |total, part| {
+                part.parse::<f64>().ok().map(|v| total * 60.0 + v)
+            })
+        })
 }
 
 /// Открывает Проводник или Finder с выделенным файлом
@@ -904,12 +1367,20 @@ impl eframe::App for App {
                         self.file_list(ui);
                         self.drop_zone(ui);
                         self.music_zone(ui);
+                        self.music_options(ui);
                     });
                     card(ui, |ui| self.transitions_card(ui));
                     card(ui, |ui| self.export_card(ui));
                 });
             });
         });
+
+        // Во время склейки окно обрезки закрыто
+        if self.job.is_none() {
+            self.trim_window(ctx);
+        } else {
+            self.editing = None;
+        }
     }
 }
 

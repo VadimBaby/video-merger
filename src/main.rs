@@ -627,7 +627,9 @@ impl Default for App {
     }
 }
 
-const EXTENSIONS: [&str; 6] = ["mp4", "mov", "m4v", "mkv", "avi", "webm"];
+const EXTENSIONS: [&str; 14] = [
+    "mp4", "mov", "avi", "mkv", "webm", "m4v", "wmv", "flv", "3gp", "mpg", "mpeg", "ts", "mts", "m2ts",
+];
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(99, 102, 241);
 const CARD: egui::Color32 = egui::Color32::from_rgb(18, 19, 24);
 const TRACK: egui::Color32 = egui::Color32::from_rgb(26, 27, 34);

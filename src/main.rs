@@ -607,7 +607,120 @@ struct Editor {
     last: Still,
 }
 
+const SIZES: [u32; 4] = [720, 1080, 1440, 2160];
+const RATES: [u32; 5] = [24, 25, 30, 50, 60];
+
+/// Сохранённый набор настроек. Музыка, клипы и их обрезка в пресет не входят
+struct Preset {
+    name: String,
+    /// Настройки в виде "ключ=значение;..." (см. Settings::encode)
+    data: String,
+}
+
+impl Settings {
+    fn encode(&self) -> String {
+        // Свой битрейт важен только когда он выбран, иначе пресет "перестанет совпадать"
+        let mbps = if self.level == CUSTOM { self.custom_mbps } else { 0.0 };
+        format!(
+            "black={};ct={};cf={};tr={};fade={};side={};vertical={};fps={};level={};mbps={mbps};\
+             format={};balance={};loop={}",
+            self.through_black,
+            self.custom_transition,
+            self.custom_fade,
+            self.transition,
+            self.fade,
+            self.short_side,
+            self.vertical,
+            self.fps,
+            self.level,
+            self.format,
+            self.balance,
+            self.loop_music,
+        )
+    }
+
+    /// Применяет пресет. Неизвестные и испорченные значения пропускаются
+    fn apply(&mut self, data: &str) {
+        for (key, value) in data.split(';').filter_map(|pair| pair.split_once('=')) {
+            let flag = value.parse::<bool>().ok();
+            let number = value.parse::<f64>().ok().filter(|v| v.is_finite());
+            let whole = value.parse::<u32>().ok();
+            let index = value.parse::<usize>().ok();
+            match key {
+                "black" => self.through_black = flag.unwrap_or(self.through_black),
+                "ct" => self.custom_transition = flag.unwrap_or(self.custom_transition),
+                "cf" => self.custom_fade = flag.unwrap_or(self.custom_fade),
+                "vertical" => self.vertical = flag.unwrap_or(self.vertical),
+                "loop" => self.loop_music = flag.unwrap_or(self.loop_music),
+                "tr" => self.transition = number.map_or(self.transition, |v| v.clamp(0.2, 3.0)),
+                "fade" => self.fade = number.map_or(self.fade, |v| v.clamp(0.2, 5.0)),
+                "balance" => self.balance = number.map_or(self.balance, |v| v.clamp(0.0, 100.0)),
+                "mbps" => {
+                    if let Some(v) = number.filter(|v| *v > 0.0) {
+                        self.custom_mbps = v.clamp(0.5, 200.0);
+                    }
+                }
+                "side" => {
+                    self.short_side = whole.filter(|v| SIZES.contains(v)).unwrap_or(self.short_side)
+                }
+                "fps" => self.fps = whole.filter(|v| RATES.contains(v)).unwrap_or(self.fps),
+                "level" => {
+                    self.level = index
+                        .filter(|v| *v <= CUSTOM + LIMITS.len())
+                        .unwrap_or(self.level)
+                }
+                "format" => {
+                    self.format = index.filter(|v| *v < FORMATS.len()).unwrap_or(self.format)
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Файл пресетов в папке настроек пользователя
+fn presets_path() -> Option<PathBuf> {
+    let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    let dir = if cfg!(windows) {
+        var("APPDATA")?
+    } else if cfg!(target_os = "macos") {
+        var("HOME")?.join("Library/Application Support")
+    } else {
+        var("HOME")?.join(".config")
+    };
+    Some(dir.join("video_merger").join("presets.txt"))
+}
+
+/// Одна строка файла — один пресет: название, табуляция, настройки
+fn load_presets() -> Vec<Preset> {
+    let text = presets_path()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .unwrap_or_default();
+    text.lines()
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(name, data)| Preset { name: name.into(), data: data.into() })
+        .collect()
+}
+
+fn save_presets(presets: &[Preset]) -> std::io::Result<()> {
+    let path = presets_path()
+        .ok_or_else(|| std::io::Error::other("не найдена папка настроек"))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let text: String = presets
+        .iter()
+        .map(|p| format!("{}\t{}\n", p.name, p.data))
+        .collect();
+    // Сначала во временный файл, чтобы сбой не испортил сохранённое
+    let part = path.with_extension("part");
+    std::fs::write(&part, text)?;
+    std::fs::rename(part, path)
+}
+
 struct App {
+    presets: Vec<Preset>,
+    preset_name: String,
     previews: std::collections::HashMap<u64, Preview>,
     editing: Option<Editor>,
     files: Vec<Clip>,
@@ -622,6 +735,8 @@ struct App {
 impl Default for App {
     fn default() -> Self {
         Self {
+            presets: load_presets(),
+            preset_name: String::new(),
             files: Vec::new(),
             previews: Default::default(),
             editing: None,
@@ -1056,6 +1171,72 @@ impl App {
         ui.checkbox(&mut s.loop_music, "Зациклить, если трек короче видео");
     }
 
+    fn presets_card(&mut self, ui: &mut egui::Ui) {
+        title(ui, "Пресеты");
+        let current = self.settings.encode();
+        let (mut apply, mut remove) = (None, None);
+        for (i, preset) in self.presets.iter().enumerate() {
+            let active = preset.data == current;
+            ui.horizontal(|ui| {
+                let width = ui.available_width() - 32.0;
+                let color = if active { egui::Color32::WHITE } else { MUTED };
+                let fill = if active { ACCENT } else { TRACK };
+                let button = egui::Button::new(egui::RichText::new(&preset.name).color(color))
+                    .wrap_mode(egui::TextWrapMode::Truncate)
+                    .fill(fill)
+                    .min_size(egui::vec2(width, 32.0));
+                if ui.add_sized([width, 32.0], button).clicked() {
+                    apply = Some(i);
+                }
+                let cross = egui::Button::new(egui::RichText::new("×").color(MUTED)).frame(false);
+                if ui.add(cross).on_hover_text("Удалить пресет").clicked() {
+                    remove = Some(i);
+                }
+            });
+        }
+        if self.presets.is_empty() {
+            ui.colored_label(MUTED, "Настройте экспорт и сохраните под своим именем");
+        }
+
+        let mut save = false;
+        ui.horizontal(|ui| {
+            let field = egui::TextEdit::singleline(&mut self.preset_name)
+                .hint_text("Название, например «Для Telegram»")
+                .char_limit(40)
+                .margin(egui::vec2(10.0, 7.0))
+                .desired_width(ui.available_width() - 120.0);
+            let response = ui.add(field);
+            let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let filled = !self.preset_name.trim().is_empty();
+            let button = egui::Button::new("Сохранить")
+                .min_size(egui::vec2(ui.available_width(), 32.0));
+            save = ui.add_enabled(filled, button).clicked() || (enter && filled);
+        });
+
+        if let Some(i) = apply {
+            self.settings.apply(&self.presets[i].data);
+        }
+        let changed = save || remove.is_some();
+        if let Some(i) = remove {
+            self.presets.remove(i);
+        }
+        if save {
+            // Табуляция и перенос строки разделяют записи в файле
+            let name = self.preset_name.trim().replace(['\t', '\n', '\r'], " ");
+            // Пресет с тем же названием перезаписывается
+            match self.presets.iter_mut().find(|p| p.name == name) {
+                Some(preset) => preset.data = self.settings.encode(),
+                None => self.presets.push(Preset { name, data: self.settings.encode() }),
+            }
+            self.preset_name.clear();
+        }
+        if changed {
+            if let Err(e) = save_presets(&self.presets) {
+                self.status = format!("Не удалось сохранить пресеты: {e}");
+            }
+        }
+    }
+
     fn transitions_card(&mut self, ui: &mut egui::Ui) {
         let s = &mut self.settings;
         title(ui, "Переходы и звук");
@@ -1085,16 +1266,14 @@ impl App {
         }
         ui.colored_label(MUTED, FORMATS[s.format].1);
         ui.colored_label(MUTED, "Разрешение");
-        let sizes = [720, 1080, 1440, 2160];
-        let i = sizes.iter().position(|v| *v == s.short_side).unwrap_or(1);
+        let i = SIZES.iter().position(|v| *v == s.short_side).unwrap_or(1);
         if let Some(i) = segmented(ui, "res", i, &["720p", "1080p", "2K", "4K"], &[]) {
-            s.short_side = sizes[i];
+            s.short_side = SIZES[i];
         }
         ui.colored_label(MUTED, "Кадр/с");
-        let rates = [24, 25, 30, 50, 60];
-        let i = rates.iter().position(|v| *v == s.fps).unwrap_or(2);
+        let i = RATES.iter().position(|v| *v == s.fps).unwrap_or(2);
         if let Some(i) = segmented(ui, "fps", i, &["24", "25", "30", "50", "60"], &[]) {
-            s.fps = rates[i];
+            s.fps = RATES[i];
         }
         ui.horizontal(|ui| {
             ui.colored_label(MUTED, "Сжатие");
@@ -1403,6 +1582,7 @@ impl eframe::App for App {
                         self.music_zone(ui);
                         self.music_options(ui);
                     });
+                    card(ui, |ui| self.presets_card(ui));
                     card(ui, |ui| self.transitions_card(ui));
                     card(ui, |ui| self.export_card(ui));
                 });

@@ -7,6 +7,9 @@ edition = "2021"
 eframe = "0.29"
 rfd = "0.15"
 
+[build-dependencies]
+winresource = "0.1"
+
 [features]
 embed = []
 

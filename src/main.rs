@@ -8,6 +8,12 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
 
+/// Значок окна. На Mac у него прозрачные поля, как у остальных значков в Dock
+#[cfg(target_os = "macos")]
+const ICON: &[u8] = include_bytes!("../assets/icon-mac.png");
+#[cfg(not(target_os = "macos"))]
+const ICON: &[u8] = include_bytes!("../assets/icon.png");
+
 const MAX_VIDEOS: usize = 10;
 const AUDIO_EXT: [&str; 6] = ["mp3", "m4a", "aac", "wav", "flac", "ogg"];
 /// Название, описание, бит на пиксель
@@ -1391,7 +1397,8 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([460.0, 820.0])
             .with_min_inner_size([430.0, 560.0])
-            .with_drag_and_drop(true),
+            .with_drag_and_drop(true)
+            .with_icon(eframe::icon_data::from_png_bytes(ICON).expect("неверный значок")),
         ..Default::default()
     };
     eframe::run_native(

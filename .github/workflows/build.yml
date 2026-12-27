@@ -28,12 +28,15 @@ jobs:
           APP="dmg/VideoMerger.app/Contents"
           mkdir -p "$APP/MacOS"
           cp target/release/video_merger "$APP/MacOS/"
+          mkdir -p "$APP/Resources"
+          cp assets/icon.icns "$APP/Resources/"
           curl -fL "$FF/ffmpeg-darwin-arm64.gz" | gzip -d > "$APP/MacOS/ffmpeg"
           chmod +x "$APP/MacOS/ffmpeg"
           cat > "$APP/Info.plist" <<'PLIST'
           <?xml version="1.0" encoding="UTF-8"?>
           <plist version="1.0"><dict>
             <key>CFBundleName</key><string>VideoMerger</string>
+            <key>CFBundleIconFile</key><string>icon</string>
             <key>CFBundleIdentifier</key><string>local.videomerger</string>
             <key>CFBundleExecutable</key><string>video_merger</string>
             <key>CFBundlePackageType</key><string>APPL</string>

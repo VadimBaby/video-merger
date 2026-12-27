@@ -24,6 +24,13 @@ const LEVELS: [(&str, &str, f64); 4] = [
     ("Сильное сжатие", "Маленький файл, в движении заметны артефакты", 0.04),
 ];
 const CUSTOM: usize = LEVELS.len();
+/// Форматы результата: расширение и подсказка под переключателем
+const FORMATS: [(&str, &str); 4] = [
+    ("mp4", "Открывается везде: телефоны, соцсети, мессенджеры"),
+    ("mov", "Для Apple и монтажных программ"),
+    ("mkv", "Открытый формат, удобен для архива"),
+    ("avi", "Для старых плееров и телевизоров"),
+];
 /// Пресеты целевого веса файла в мегабайтах. В Settings::level идут сразу после «Своё»
 const LIMITS: [f64; 2] = [15.0, 50.0];
 /// Самый короткий кусок, который можно оставить при обрезке, в секундах
@@ -139,6 +146,8 @@ struct Settings {
     fps: u32,
     level: usize,
     custom_mbps: f64,
+    /// Номер в FORMATS
+    format: usize,
     music: Option<PathBuf>,
     /// 0 — только видео, 50 — поровну, 100 — только музыка
     balance: f64,
@@ -190,7 +199,7 @@ impl Settings {
         match self.limit_mb() {
             None => pixels * LEVELS[self.level].2 / 1e6,
             Some(mb) => {
-                // 5% запаса на служебные данные MP4
+                // 5% запаса на служебные данные файла
                 let total = mb * 8000.0 * 0.95 / seconds.max(0.1);
                 let video = (total - self.audio_kbps(seconds)).max(0.0) / 1000.0;
                 // Короткий ролик незачем раздувать выше максимального качества
@@ -362,6 +371,10 @@ fn merge(
     Ok(())
 }
 
+fn has_extension(path: &Path, ext: &str) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext))
+}
+
 /// Всё, что не меняется между проходами кодирования
 struct Encoder<'a> {
     inputs: Vec<OsString>,
@@ -394,7 +407,8 @@ impl Encoder<'_> {
             .arg(format!("{:.0}k", video_kbps * 1.5))
             .arg("-bufsize")
             .arg(format!("{:.0}k", video_kbps * 2.0))
-            .args(["-c:a", "aac", "-b:a"])
+            // В AVI со звуком AAC многие плееры не дружат, поэтому там AC-3
+            .args(["-c:a", if has_extension(output, "avi") { "ac3" } else { "aac" }, "-b:a"])
             .arg(format!("{audio_kbps:.0}k"));
         if let Some((number, log)) = pass {
             cmd.arg("-pass").arg(number.to_string()).arg("-passlogfile").arg(log);
@@ -403,7 +417,11 @@ impl Encoder<'_> {
         if matches!(pass, Some((1, _))) {
             cmd.args(["-f", "null", "-"]);
         } else {
-            cmd.args(["-movflags", "+faststart"]).arg(output);
+            // Оглавление в начале файла есть только у MP4 и MOV
+            if has_extension(output, "mp4") || has_extension(output, "mov") {
+                cmd.args(["-movflags", "+faststart"]);
+            }
+            cmd.arg(output);
         }
         let mut child = cmd
             .stdin(Stdio::null())
@@ -619,6 +637,7 @@ impl Default for App {
                 vertical: false,
                 fps: 30,
                 level: 1,
+                format: 0,
                 custom_mbps: 8.0,
                 music: None,
                 balance: 15.0,
@@ -711,14 +730,15 @@ impl App {
     }
 
     fn start(&mut self, ctx: &egui::Context) {
+        let ext = FORMATS[self.settings.format].0;
         let Some(mut output) = rfd::FileDialog::new()
-            .add_filter("MP4", &["mp4"])
-            .set_file_name("result.mp4")
+            .add_filter(ext.to_uppercase(), &[ext])
+            .set_file_name(format!("result.{ext}"))
             .save_file()
         else {
             return;
         };
-        output.set_extension("mp4");
+        output.set_extension(ext);
 
         let (tx, rx) = channel();
         let (files, settings, ctx) = (self.files.clone(), self.settings.clone(), ctx.clone());
@@ -1058,6 +1078,12 @@ impl App {
         if let Some(i) = segmented(ui, "ar", usize::from(s.vertical), &["16:9", "9:16"], &icons) {
             s.vertical = i == 1;
         }
+        ui.colored_label(MUTED, "Тип файла");
+        let types = ["MP4", "MOV", "MKV", "AVI"];
+        if let Some(i) = segmented(ui, "type", s.format, &types, &[]) {
+            s.format = i;
+        }
+        ui.colored_label(MUTED, FORMATS[s.format].1);
         ui.colored_label(MUTED, "Разрешение");
         let sizes = [720, 1080, 1440, 2160];
         let i = sizes.iter().position(|v| *v == s.short_side).unwrap_or(1);
